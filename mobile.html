@@ -3625,27 +3625,54 @@ if (window.__pendingStart && window.startGame){
   // 桌面端到此结束 —— 不绑触摸控件，行为完全等同 index.html
   if (!isTouch) return;
 
+  // 触屏端：拦截浏览器从 touch 事件合成的鼠标事件（mousedown/move/up），
+  // 避免原版 document.addEventListener('mousedown') 误激活 PickupChannel，
+  // 也避免 mousemove 干扰 yaw/pitch。
+  // 注意：click 事件保留，否则 startBtn / 回放 / 重开 等按钮无法工作。
+  ['mousedown','mouseup','mousemove'].forEach(type => {
+    window.addEventListener(type, e => {
+      e.stopImmediatePropagation();
+      e.preventDefault();
+    }, { capture: true });
+  });
+
   // 安全获取游戏关键全局
   function getMe(){ return (window.State && State.players && State.players[0]) || null; }
   function gameLive(){ return window.State && State.running && !State.paused; }
 
-  // ===== 虚拟摇杆（左下） =====
+  // ===== 屏幕底部调试条 =====
+  const dbg = document.createElement('div');
+  dbg.id = 'mcDbg';
+  dbg.style.cssText = 'position:fixed;left:6px;bottom:4px;z-index:9998;background:rgba(0,0,0,.55);color:#9fff9f;font:10px/1.3 monospace;padding:3px 6px;border-radius:3px;pointer-events:none;letter-spacing:0;';
+  dbg.textContent = 'dbg';
+  document.body.appendChild(dbg);
+  let dbgInfo = { joyId:null, joyDx:0, joyDy:0, lookId:null, keys:'', loops:0 };
+  function refreshDbg(){
+    const me = getMe();
+    const pos = me ? `(${me.pos.x.toFixed(1)},${me.pos.z.toFixed(1)})` : '-';
+    const k = window.Keys ? ['KeyW','KeyA','KeyS','KeyD','ShiftLeft','Space','KeyC']
+      .filter(x => Keys[x]).join('+') || '∅' : 'NoKeys';
+    dbg.textContent = `joy=${dbgInfo.joyId??'-'} dx=${dbgInfo.joyDx|0} dy=${dbgInfo.joyDy|0} | look=${dbgInfo.lookId??'-'} | keys=${k} | pos=${pos}`;
+  }
+  setInterval(refreshDbg, 150);
+
+  // ===== 虚拟摇杆（左下） — 用 touch events =====
   const joy   = document.getElementById('mcJoy');
   const knob  = document.getElementById('mcJoyKnob');
-  const joyState = { active:false, id:0, cx:0, cy:0, r:55, dx:0, dy:0 };
+  const joyState = { id:null, cx:0, cy:0, r:55, dx:0, dy:0 };
   let runBtnHeld = false;
 
   function setMoveKeys(){
     if (!window.Keys) return;
     Keys['KeyW'] = Keys['KeyS'] = Keys['KeyA'] = Keys['KeyD'] = false;
-    if (!joyState.active) {
+    const active = joyState.id !== null;
+    if (!active){
       if (!runBtnHeld) Keys['ShiftLeft'] = false;
       return;
     }
     const r = joyState.r;
-    const dz = r * 0.18;
     const len = Math.hypot(joyState.dx, joyState.dy);
-    if (len < dz){
+    if (len < r * 0.18){
       if (!runBtnHeld) Keys['ShiftLeft'] = false;
       return;
     }
@@ -3655,98 +3682,158 @@ if (window.__pendingStart && window.startGame){
     if (ny >  0.35) Keys['KeyS'] = true;
     if (nx < -0.35) Keys['KeyA'] = true;
     if (nx >  0.35) Keys['KeyD'] = true;
-    // 摇杆推到外圈 → 自动跑
     Keys['ShiftLeft'] = (len > r * 0.85) || runBtnHeld;
   }
 
-  joy.addEventListener('pointerdown', e => {
-    e.preventDefault();
-    try { joy.setPointerCapture(e.pointerId); } catch(_){}
+  function joyStart(t){
     const rect = joy.getBoundingClientRect();
     joyState.cx = rect.left + rect.width / 2;
     joyState.cy = rect.top  + rect.height / 2;
     joyState.r  = rect.width / 2 - 8;
-    joyState.active = true;
-    joyState.id = e.pointerId;
-    joyState.dx = e.clientX - joyState.cx;
-    joyState.dy = e.clientY - joyState.cy;
-    setMoveKeys();
-  });
-  joy.addEventListener('pointermove', e => {
-    if (!joyState.active || joyState.id !== e.pointerId) return;
-    let dx = e.clientX - joyState.cx;
-    let dy = e.clientY - joyState.cy;
-    const len = Math.hypot(dx, dy);
-    if (len > joyState.r){ dx = dx / len * joyState.r; dy = dy / len * joyState.r; }
-    joyState.dx = dx; joyState.dy = dy;
-    knob.style.transform = `translate(calc(-50% + ${dx}px), calc(-50% + ${dy}px))`;
-    setMoveKeys();
-  });
-  function endJoy(e){
-    if (joyState.id !== e.pointerId) return;
-    joyState.active = false;
-    joyState.dx = joyState.dy = 0;
-    knob.style.transform = 'translate(-50%, -50%)';
+    joyState.id = t.identifier;
+    joyState.dx = t.clientX - joyState.cx;
+    joyState.dy = t.clientY - joyState.cy;
+    dbgInfo.joyId = t.identifier;
+    dbgInfo.joyDx = joyState.dx; dbgInfo.joyDy = joyState.dy;
     setMoveKeys();
   }
-  joy.addEventListener('pointerup', endJoy);
-  joy.addEventListener('pointercancel', endJoy);
+  function joyMove(t){
+    let dx = t.clientX - joyState.cx;
+    let dy = t.clientY - joyState.cy;
+    const len = Math.hypot(dx, dy);
+    if (len > joyState.r){
+      dx = dx / len * joyState.r;
+      dy = dy / len * joyState.r;
+    }
+    joyState.dx = dx; joyState.dy = dy;
+    knob.style.transform = `translate(calc(-50% + ${dx}px), calc(-50% + ${dy}px))`;
+    dbgInfo.joyDx = dx | 0; dbgInfo.joyDy = dy | 0;
+    setMoveKeys();
+  }
+  function joyEnd(){
+    joyState.id = null;
+    joyState.dx = joyState.dy = 0;
+    knob.style.transform = 'translate(-50%, -50%)';
+    dbgInfo.joyId = null; dbgInfo.joyDx = 0; dbgInfo.joyDy = 0;
+    setMoveKeys();
+  }
 
-  // ===== 视角拖拽 =====
-  const lookPad = document.getElementById('mcLookPad');
-  const lookState = { active:false, id:0, lastX:0, lastY:0 };
-  lookPad.addEventListener('pointerdown', e => {
+  // 摇杆 touchstart 直接绑在元素上，明确 passive:false 才能 preventDefault
+  joy.addEventListener('touchstart', e => {
     e.preventDefault();
-    if (lookState.active) return;
-    try { lookPad.setPointerCapture(e.pointerId); } catch(_){}
-    lookState.active = true;
-    lookState.id = e.pointerId;
-    lookState.lastX = e.clientX;
-    lookState.lastY = e.clientY;
-  });
-  lookPad.addEventListener('pointermove', e => {
-    if (!lookState.active || lookState.id !== e.pointerId) return;
+    if (joyState.id !== null) return;
+    const t = e.changedTouches[0];
+    joyStart(t);
+  }, { passive: false });
+
+  // ===== 视角拖拽（lookPad） =====
+  const lookPad = document.getElementById('mcLookPad');
+  const lookState = { id:null, lastX:0, lastY:0 };
+
+  function lookStart(t){
+    lookState.id = t.identifier;
+    lookState.lastX = t.clientX;
+    lookState.lastY = t.clientY;
+    dbgInfo.lookId = t.identifier;
+  }
+  function lookMove(t){
     if (!gameLive()) return;
     const me = getMe(); if (!me) return;
-    const dx = e.clientX - lookState.lastX;
-    const dy = e.clientY - lookState.lastY;
-    lookState.lastX = e.clientX;
-    lookState.lastY = e.clientY;
+    const dx = t.clientX - lookState.lastX;
+    const dy = t.clientY - lookState.lastY;
+    lookState.lastX = t.clientX;
+    lookState.lastY = t.clientY;
     const sens = 0.005;
     me.yaw   -= dx * sens;
     me.pitch -= dy * sens;
     me.pitch = Math.max(-Math.PI/2 + 0.05, Math.min(Math.PI/2 - 0.05, me.pitch));
-  });
-  function endLook(e){
-    if (lookState.id !== e.pointerId) return;
-    lookState.active = false;
   }
-  lookPad.addEventListener('pointerup', endLook);
-  lookPad.addEventListener('pointercancel', endLook);
+  function lookEnd(){
+    lookState.id = null;
+    dbgInfo.lookId = null;
+  }
 
-  // ===== 按钮通用绑定（按住型 / 点击型） =====
+  lookPad.addEventListener('touchstart', e => {
+    e.preventDefault();
+    if (lookState.id !== null) return;
+    const t = e.changedTouches[0];
+    lookStart(t);
+  }, { passive: false });
+
+  // ===== 全局 touchmove / touchend：在 document 级跟踪所有手指 =====
+  // 这样手指即使滑出原元素也能继续控制
+  document.addEventListener('touchmove', e => {
+    let used = false;
+    for (let i = 0; i < e.changedTouches.length; i++){
+      const t = e.changedTouches[i];
+      if (joyState.id !== null && t.identifier === joyState.id){
+        joyMove(t); used = true;
+      }
+      if (lookState.id !== null && t.identifier === lookState.id){
+        lookMove(t); used = true;
+      }
+    }
+    if (used) e.preventDefault();
+  }, { passive: false });
+
+  document.addEventListener('touchend', e => {
+    for (let i = 0; i < e.changedTouches.length; i++){
+      const t = e.changedTouches[i];
+      if (joyState.id !== null && t.identifier === joyState.id) joyEnd();
+      if (lookState.id !== null && t.identifier === lookState.id) lookEnd();
+    }
+  }, { passive: false });
+  document.addEventListener('touchcancel', e => {
+    for (let i = 0; i < e.changedTouches.length; i++){
+      const t = e.changedTouches[i];
+      if (joyState.id !== null && t.identifier === joyState.id) joyEnd();
+      if (lookState.id !== null && t.identifier === lookState.id) lookEnd();
+    }
+  }, { passive: false });
+
+  // ===== 按钮通用绑定（按住型 / 点击型） — 用 touch events =====
   function bindHold(el, onDown, onUp){
-    el.addEventListener('pointerdown', e => {
+    let touchId = null;
+    el.addEventListener('touchstart', e => {
       e.preventDefault();
+      if (touchId !== null) return;
+      touchId = e.changedTouches[0].identifier;
       el.classList.add('pressed');
-      try { el.setPointerCapture(e.pointerId); } catch(_){}
       onDown && onDown();
-    });
-    const up = () => { el.classList.remove('pressed'); onUp && onUp(); };
-    el.addEventListener('pointerup', up);
-    el.addEventListener('pointercancel', up);
+    }, { passive: false });
+    const upFn = e => {
+      for (let i = 0; i < e.changedTouches.length; i++){
+        if (e.changedTouches[i].identifier === touchId){
+          touchId = null;
+          el.classList.remove('pressed');
+          onUp && onUp();
+          break;
+        }
+      }
+    };
+    el.addEventListener('touchend', upFn, { passive: false });
+    el.addEventListener('touchcancel', upFn, { passive: false });
   }
   function bindTap(el, onTap){
-    el.addEventListener('pointerdown', e => {
+    let touchId = null;
+    el.addEventListener('touchstart', e => {
       e.preventDefault();
+      if (touchId !== null) return;
+      touchId = e.changedTouches[0].identifier;
       el.classList.add('pressed');
-    });
-    el.addEventListener('pointerup', e => {
-      e.preventDefault();
-      el.classList.remove('pressed');
-      onTap && onTap();
-    });
-    el.addEventListener('pointercancel', () => el.classList.remove('pressed'));
+    }, { passive: false });
+    const endFn = (fire) => e => {
+      for (let i = 0; i < e.changedTouches.length; i++){
+        if (e.changedTouches[i].identifier === touchId){
+          touchId = null;
+          el.classList.remove('pressed');
+          if (fire) onTap && onTap();
+          break;
+        }
+      }
+    };
+    el.addEventListener('touchend', endFn(true), { passive: false });
+    el.addEventListener('touchcancel', endFn(false), { passive: false });
   }
 
   // 跳 — 点击：模拟空格按下 80ms
