@@ -3577,6 +3577,15 @@ if (window.__pendingStart && window.startGame){
 (function setupMobile(){
   'use strict';
 
+  // === 阶段诊断条（始终显示，移动端定位脚本是否执行到最后） ===
+  let stageEl = document.createElement('div');
+  stageEl.id = 'mcStage';
+  stageEl.style.cssText = 'position:fixed;left:6px;top:60px;z-index:9999;background:rgba(0,0,0,.7);color:#7af;font:10px/1.4 monospace;padding:4px 8px;border-radius:3px;pointer-events:none;max-width:90vw;';
+  stageEl.textContent = 'stage: 0 init';
+  (document.body || document.documentElement).appendChild(stageEl);
+  function stage(s){ try { stageEl.textContent = 'stage: ' + s; } catch(_){} }
+  stage('1 IIFE entered');
+
   // 错误浮窗，方便真机调试
   function showErr(msg){
     try {
@@ -3588,14 +3597,17 @@ if (window.__pendingStart && window.startGame){
   }
   window.addEventListener('error', e => {
     showErr('ERR: ' + (e.message || e.error) + ' @ ' + (e.filename||'?') + ':' + (e.lineno||'?'));
+    stage('ERR: ' + (e.message||'?').slice(0,40));
   });
   window.addEventListener('unhandledrejection', e => {
     showErr('REJ: ' + (e.reason && (e.reason.stack || e.reason.message) || e.reason));
   });
+  stage('2 err handlers ready');
 
   // 检测触屏（兼容桌面 Chrome 模拟）
   const isTouch = ('ontouchstart' in window) || (navigator.maxTouchPoints > 0) || matchMedia('(pointer: coarse)').matches;
   if (isTouch) document.body.classList.add('touch');
+  stage('3 isTouch=' + isTouch);
 
   // 限制 DPR：手机 3x 直接卡，封到 1.5；桌面允许 2
   try {
@@ -3623,7 +3635,8 @@ if (window.__pendingStart && window.startGame){
   } catch(_){}
 
   // 桌面端到此结束 —— 不绑触摸控件，行为完全等同 index.html
-  if (!isTouch) return;
+  if (!isTouch) { stage('4 desktop, exit'); return; }
+  stage('4 touch path');
 
   // 触屏端：拦截浏览器从 touch 事件合成的鼠标事件（mousedown/move/up），
   // 避免原版 document.addEventListener('mousedown') 误激活 PickupChannel，
@@ -3635,6 +3648,7 @@ if (window.__pendingStart && window.startGame){
       e.preventDefault();
     }, { capture: true });
   });
+  stage('5 mouse intercept ok');
 
   // 安全获取游戏关键全局
   function getMe(){ return (window.State && State.players && State.players[0]) || null; }
@@ -3656,17 +3670,31 @@ if (window.__pendingStart && window.startGame){
   }
   setInterval(refreshDbg, 150);
 
-  // ===== 虚拟摇杆（左下） — 用 touch events =====
+  // ===== 虚拟摇杆（左下） — document 级事件派发 =====
   const joy   = document.getElementById('mcJoy');
   const knob  = document.getElementById('mcJoyKnob');
+  const lookPad = document.getElementById('mcLookPad');
+  const btnJump = document.getElementById('mcJump');
+  const btnCrouch = document.getElementById('mcCrouch');
+  const btnPick = document.getElementById('mcPick');
+  const btnRun = document.getElementById('mcRun');
+  const btnGear = document.getElementById('mcGear');
+
+  if (!joy || !knob || !lookPad || !btnJump || !btnCrouch || !btnPick || !btnRun || !btnGear){
+    stage('FATAL: missing UI element'); return;
+  }
+  stage('6 elements found');
+
   const joyState = { id:null, cx:0, cy:0, r:55, dx:0, dy:0 };
+  const lookState = { id:null, lastX:0, lastY:0 };
   let runBtnHeld = false;
+  // 按钮当前持有的 touch identifier（用 Map: el -> touchId）
+  const btnHolds = new Map();
 
   function setMoveKeys(){
     if (!window.Keys) return;
     Keys['KeyW'] = Keys['KeyS'] = Keys['KeyA'] = Keys['KeyD'] = false;
-    const active = joyState.id !== null;
-    if (!active){
+    if (joyState.id === null){
       if (!runBtnHeld) Keys['ShiftLeft'] = false;
       return;
     }
@@ -3676,13 +3704,32 @@ if (window.__pendingStart && window.startGame){
       if (!runBtnHeld) Keys['ShiftLeft'] = false;
       return;
     }
-    const nx = joyState.dx / r;
-    const ny = joyState.dy / r;
+    const nx = joyState.dx / r, ny = joyState.dy / r;
     if (ny < -0.35) Keys['KeyW'] = true;
     if (ny >  0.35) Keys['KeyS'] = true;
     if (nx < -0.35) Keys['KeyA'] = true;
     if (nx >  0.35) Keys['KeyD'] = true;
     Keys['ShiftLeft'] = (len > r * 0.85) || runBtnHeld;
+  }
+
+  // 根据 (x,y) 找出该坐标命中的 mc 控件
+  function hitTest(x, y){
+    // 先看几个按钮（小元素优先）
+    for (const el of [btnJump, btnCrouch, btnPick, btnRun, btnGear]){
+      const r = el.getBoundingClientRect();
+      if (x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) return el;
+    }
+    // 摇杆
+    {
+      const r = joy.getBoundingClientRect();
+      if (x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) return joy;
+    }
+    // 视角拖拽区
+    {
+      const r = lookPad.getBoundingClientRect();
+      if (x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) return lookPad;
+    }
+    return null;
   }
 
   function joyStart(t){
@@ -3694,17 +3741,13 @@ if (window.__pendingStart && window.startGame){
     joyState.dx = t.clientX - joyState.cx;
     joyState.dy = t.clientY - joyState.cy;
     dbgInfo.joyId = t.identifier;
-    dbgInfo.joyDx = joyState.dx; dbgInfo.joyDy = joyState.dy;
+    dbgInfo.joyDx = joyState.dx | 0; dbgInfo.joyDy = joyState.dy | 0;
     setMoveKeys();
   }
   function joyMove(t){
-    let dx = t.clientX - joyState.cx;
-    let dy = t.clientY - joyState.cy;
+    let dx = t.clientX - joyState.cx, dy = t.clientY - joyState.cy;
     const len = Math.hypot(dx, dy);
-    if (len > joyState.r){
-      dx = dx / len * joyState.r;
-      dy = dy / len * joyState.r;
-    }
+    if (len > joyState.r){ dx = dx / len * joyState.r; dy = dy / len * joyState.r; }
     joyState.dx = dx; joyState.dy = dy;
     knob.style.transform = `translate(calc(-50% + ${dx}px), calc(-50% + ${dy}px))`;
     dbgInfo.joyDx = dx | 0; dbgInfo.joyDy = dy | 0;
@@ -3718,22 +3761,9 @@ if (window.__pendingStart && window.startGame){
     setMoveKeys();
   }
 
-  // 摇杆 touchstart 直接绑在元素上，明确 passive:false 才能 preventDefault
-  joy.addEventListener('touchstart', e => {
-    e.preventDefault();
-    if (joyState.id !== null) return;
-    const t = e.changedTouches[0];
-    joyStart(t);
-  }, { passive: false });
-
-  // ===== 视角拖拽（lookPad） =====
-  const lookPad = document.getElementById('mcLookPad');
-  const lookState = { id:null, lastX:0, lastY:0 };
-
   function lookStart(t){
     lookState.id = t.identifier;
-    lookState.lastX = t.clientX;
-    lookState.lastY = t.clientY;
+    lookState.lastX = t.clientX; lookState.lastY = t.clientY;
     dbgInfo.lookId = t.identifier;
   }
   function lookMove(t){
@@ -3741,8 +3771,7 @@ if (window.__pendingStart && window.startGame){
     const me = getMe(); if (!me) return;
     const dx = t.clientX - lookState.lastX;
     const dy = t.clientY - lookState.lastY;
-    lookState.lastX = t.clientX;
-    lookState.lastY = t.clientY;
+    lookState.lastX = t.clientX; lookState.lastY = t.clientY;
     const sens = 0.005;
     me.yaw   -= dx * sens;
     me.pitch -= dy * sens;
@@ -3753,154 +3782,118 @@ if (window.__pendingStart && window.startGame){
     dbgInfo.lookId = null;
   }
 
-  lookPad.addEventListener('touchstart', e => {
-    e.preventDefault();
-    if (lookState.id !== null) return;
-    const t = e.changedTouches[0];
-    lookStart(t);
-  }, { passive: false });
-
-  // ===== 全局 touchmove / touchend：在 document 级跟踪所有手指 =====
-  // 这样手指即使滑出原元素也能继续控制
-  document.addEventListener('touchmove', e => {
-    let used = false;
-    for (let i = 0; i < e.changedTouches.length; i++){
-      const t = e.changedTouches[i];
-      if (joyState.id !== null && t.identifier === joyState.id){
-        joyMove(t); used = true;
-      }
-      if (lookState.id !== null && t.identifier === lookState.id){
-        lookMove(t); used = true;
-      }
-    }
-    if (used) e.preventDefault();
-  }, { passive: false });
-
-  document.addEventListener('touchend', e => {
-    for (let i = 0; i < e.changedTouches.length; i++){
-      const t = e.changedTouches[i];
-      if (joyState.id !== null && t.identifier === joyState.id) joyEnd();
-      if (lookState.id !== null && t.identifier === lookState.id) lookEnd();
-    }
-  }, { passive: false });
-  document.addEventListener('touchcancel', e => {
-    for (let i = 0; i < e.changedTouches.length; i++){
-      const t = e.changedTouches[i];
-      if (joyState.id !== null && t.identifier === joyState.id) joyEnd();
-      if (lookState.id !== null && t.identifier === lookState.id) lookEnd();
-    }
-  }, { passive: false });
-
-  // ===== 按钮通用绑定（按住型 / 点击型） — 用 touch events =====
-  function bindHold(el, onDown, onUp){
-    let touchId = null;
-    el.addEventListener('touchstart', e => {
-      e.preventDefault();
-      if (touchId !== null) return;
-      touchId = e.changedTouches[0].identifier;
-      el.classList.add('pressed');
-      onDown && onDown();
-    }, { passive: false });
-    const upFn = e => {
-      for (let i = 0; i < e.changedTouches.length; i++){
-        if (e.changedTouches[i].identifier === touchId){
-          touchId = null;
-          el.classList.remove('pressed');
-          onUp && onUp();
-          break;
-        }
-      }
-    };
-    el.addEventListener('touchend', upFn, { passive: false });
-    el.addEventListener('touchcancel', upFn, { passive: false });
-  }
-  function bindTap(el, onTap){
-    let touchId = null;
-    el.addEventListener('touchstart', e => {
-      e.preventDefault();
-      if (touchId !== null) return;
-      touchId = e.changedTouches[0].identifier;
-      el.classList.add('pressed');
-    }, { passive: false });
-    const endFn = (fire) => e => {
-      for (let i = 0; i < e.changedTouches.length; i++){
-        if (e.changedTouches[i].identifier === touchId){
-          touchId = null;
-          el.classList.remove('pressed');
-          if (fire) onTap && onTap();
-          break;
-        }
-      }
-    };
-    el.addEventListener('touchend', endFn(true), { passive: false });
-    el.addEventListener('touchcancel', endFn(false), { passive: false });
-  }
-
-  // 跳 — 点击：模拟空格按下 80ms
-  bindTap(document.getElementById('mcJump'), () => {
-    if (!window.Keys || !gameLive()) return;
-    Keys['Space'] = true;
-    setTimeout(() => { Keys['Space'] = false; }, 80);
-  });
-
-  // 蹲 — 按住 KeyC
-  bindHold(document.getElementById('mcCrouch'),
-    () => { if (window.Keys) Keys['KeyC'] = true; },
-    () => { if (window.Keys) Keys['KeyC'] = false; }
-  );
-
-  // 跑 — 按住 ShiftLeft
-  bindHold(document.getElementById('mcRun'),
-    () => { runBtnHeld = true; if (window.Keys) Keys['ShiftLeft'] = true; },
-    () => { runBtnHeld = false; setMoveKeys(); }
-  );
-
-  // 拾 — 按住启动 PickupChannel（与桌面长按左键一致）
-  const pickBtn = document.getElementById('mcPick');
-  bindHold(pickBtn,
-    () => {
-      if (!gameLive()) return;
-      if (typeof PickupChannel !== 'undefined'){
+  // 按钮按下/抬起处理 —— 用 element 作为 key，touchId 作为值
+  function btnDown(el, t){
+    btnHolds.set(el, t.identifier);
+    el.classList.add('pressed');
+    if (el === btnJump){
+      if (window.Keys && gameLive()){ Keys['Space'] = true; setTimeout(()=>{ Keys['Space'] = false; }, 80); }
+    } else if (el === btnCrouch){
+      if (window.Keys) Keys['KeyC'] = true;
+    } else if (el === btnRun){
+      runBtnHeld = true;
+      if (window.Keys) Keys['ShiftLeft'] = true;
+    } else if (el === btnPick){
+      if (gameLive() && typeof PickupChannel !== 'undefined'){
         PickupChannel.active = true;
         PickupChannel.t = 0;
         PickupChannel.target = null;
       }
-    },
-    () => {
+    } else if (el === btnGear){
+      try {
+        if (!State.running) return;
+        if (State.paused){
+          if (typeof closePauseMenu === 'function') closePauseMenu();
+        } else {
+          if (typeof openPauseMenu === 'function') openPauseMenu();
+        }
+      } catch(_){}
+    }
+  }
+  function btnUp(el){
+    btnHolds.delete(el);
+    el.classList.remove('pressed');
+    if (el === btnCrouch){
+      if (window.Keys) Keys['KeyC'] = false;
+    } else if (el === btnRun){
+      runBtnHeld = false;
+      setMoveKeys();
+    } else if (el === btnPick){
       if (typeof PickupChannel !== 'undefined'){
         PickupChannel.active = false;
         PickupChannel.target = null;
         PickupChannel.t = 0;
       }
     }
-  );
+    // jump / gear 都是 tap，up 时不需要额外动作
+  }
+
+  // ===== 单一 document 级派发器 =====
+  document.addEventListener('touchstart', e => {
+    let handled = false;
+    for (let i = 0; i < e.changedTouches.length; i++){
+      const t = e.changedTouches[i];
+      const el = hitTest(t.clientX, t.clientY);
+      if (!el) continue;
+      handled = true;
+      if (el === joy){
+        if (joyState.id === null) joyStart(t);
+      } else if (el === lookPad){
+        if (lookState.id === null) lookStart(t);
+      } else {
+        // 一个按钮
+        if (!btnHolds.has(el)) btnDown(el, t);
+      }
+    }
+    if (handled) e.preventDefault();
+  }, { passive: false });
+
+  document.addEventListener('touchmove', e => {
+    let handled = false;
+    for (let i = 0; i < e.changedTouches.length; i++){
+      const t = e.changedTouches[i];
+      if (joyState.id !== null && t.identifier === joyState.id){
+        joyMove(t); handled = true;
+      } else if (lookState.id !== null && t.identifier === lookState.id){
+        lookMove(t); handled = true;
+      }
+    }
+    if (handled) e.preventDefault();
+  }, { passive: false });
+
+  function endTouches(e){
+    for (let i = 0; i < e.changedTouches.length; i++){
+      const t = e.changedTouches[i];
+      if (joyState.id !== null && t.identifier === joyState.id) joyEnd();
+      else if (lookState.id !== null && t.identifier === lookState.id) lookEnd();
+      else {
+        // 找有同 touchId 的按钮
+        for (const [el, id] of btnHolds){
+          if (id === t.identifier){ btnUp(el); break; }
+        }
+      }
+    }
+  }
+  document.addEventListener('touchend', endTouches, { passive: false });
+  document.addEventListener('touchcancel', endTouches, { passive: false });
+
+  stage('7 touch handlers ready');
 
   // 拾按钮 ready 高亮（附近有可拾物则变绿）
   setInterval(() => {
     try {
-      if (!gameLive()){ pickBtn.classList.remove('ready'); return; }
+      if (!gameLive()){ btnPick.classList.remove('ready'); return; }
       const me = getMe();
       if (!me || typeof findNearestTreasure !== 'function'){
-        pickBtn.classList.remove('ready'); return;
+        btnPick.classList.remove('ready'); return;
       }
       const t = findNearestTreasure(me.pos, CONFIG.PICKUP_RANGE);
-      pickBtn.classList.toggle('ready', !!t);
+      btnPick.classList.toggle('ready', !!t);
     } catch(_){
-      pickBtn.classList.remove('ready');
+      btnPick.classList.remove('ready');
     }
   }, 200);
 
-  // 齿轮 — 暂停 / 恢复
-  bindTap(document.getElementById('mcGear'), () => {
-    try {
-      if (!State.running) return;
-      if (State.paused){
-        if (typeof closePauseMenu === 'function') closePauseMenu();
-      } else {
-        if (typeof openPauseMenu === 'function') openPauseMenu();
-      }
-    } catch(_){}
-  });
 
   /* 触屏端：阻止 startGame 内部的 PointerLock 请求触发浏览器警告 / 用户手势缺失错误。
      不修改原函数，而是在 canvas 真正调用 requestPointerLock 时直接 no-op。
@@ -3921,12 +3914,17 @@ if (window.__pendingStart && window.startGame){
       if (patchPointerLock() || Date.now() - t0 > 5000) clearInterval(iv);
     }, 100);
   }
+  stage('8 pointer-lock patched');
 
   // 当屏幕变化（旋转、IDE 全屏切换）时让原版 resize 监听器自然处理；
   // 但保险起见再触发一次确保 canvas 重绘
   window.addEventListener('orientationchange', () => {
     setTimeout(() => window.dispatchEvent(new Event('resize')), 200);
   });
+
+  stage('9 setup complete ✓');
+  // 5 秒后自动隐藏 stage 浮窗（不打扰玩家）
+  setTimeout(() => { try { stageEl.style.display = 'none'; } catch(_){} }, 5000);
 })();
 </script>
 </body>
